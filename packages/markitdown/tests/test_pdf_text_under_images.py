@@ -122,3 +122,73 @@ def test_text_on_a_figure_is_kept_and_the_figure_described(tmp_path: Path) -> No
     assert RULE.format(p=1, i=0) in out
     assert client.chat.completions.create.call_count == 1
     assert "A figure." in out
+
+
+
+
+def test_tight_scan_pictures_are_not_described(tmp_path: Path) -> None:
+    """Over 90% coverage the library keeps the text itself; the page pictures
+    must still not be sent to the model, and two runs must give the same text."""
+    pdf = _scanned_pdf(tmp_path / "tight.pdf", 0.95)
+    client = _client()
+    out = _convert(pdf, client)
+    assert client.chat.completions.create.call_count == 0
+    assert RULE.format(p=3, i=29) in out
+    answers = iter(f"Reading {n}." for n in range(100))
+    varying = MagicMock()
+    varying.chat.completions.create.side_effect = lambda *a, **k: MagicMock(
+        choices=[MagicMock(message=MagicMock(content=next(answers)))]
+    )
+    assert _convert(pdf, varying) == _convert(pdf, varying)
+
+
+def test_scan_page_with_one_short_line_keeps_it(tmp_path: Path) -> None:
+    """A scanned page with very little text, inside an otherwise text PDF."""
+    doc = pymupdf.open()
+    for p in range(2):
+        page = doc.new_page(width=W, height=H)
+        for i in range(30):
+            page.insert_text((60, 60 + i * 20), RULE.format(p=p, i=i), fontsize=9)
+    page = doc.new_page(width=W, height=H)
+    s = 0.85**0.5
+    rect = pymupdf.Rect((W - W * s) / 2, (H - H * s) / 2, (W + W * s) / 2, (H + H * s) / 2)
+    page.insert_image(rect, pixmap=_picture(200, 280, 235), keep_proportion=False)
+    page.insert_text((rect.x0 + 30, rect.y0 + 60), "Short OCR line 12ab", fontsize=9, render_mode=3)
+    path = tmp_path / "sparse.pdf"
+    doc.save(path)
+    assert "Short OCR line 12ab" in _convert(path)
+
+
+def test_big_labelled_chart_next_to_text_is_described(tmp_path: Path) -> None:
+    """A large chart with labels on it, plus body text off it, is not a scan."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=W, height=H)
+    chart = pymupdf.Rect(40, 40, W - 40, H * 0.8)
+    page.insert_image(chart, pixmap=_picture(300, 300))
+    # About 83% of the page's letters sit on the chart: well above a loose
+    # "mostly on pictures" rule, still clearly not a scan.
+    for i in range(12):
+        page.insert_text((chart.x0 + 20, chart.y0 + 30 + i * 40), f"Chart label {i}: fee revenue {i}", fontsize=9)
+    page.insert_text((40, H * 0.8 + 20), RULE.format(p=1, i=0), fontsize=9)
+    path = tmp_path / "chart.pdf"
+    doc.save(path)
+    client = _client()
+    out = _convert(path, client)
+    assert client.chat.completions.create.call_count == 1
+    assert "A figure." in out
+    assert "Chart label 11: fee revenue 11" in out
+    assert RULE.format(p=1, i=0) in out
+
+
+def test_page_with_only_a_picture_is_logged(tmp_path: Path, caplog) -> None:
+    doc = pymupdf.open()
+    page = doc.new_page(width=W, height=H)
+    for i in range(20):
+        page.insert_text((60, 60 + i * 20), RULE.format(p=1, i=i), fontsize=9)
+    page = doc.new_page(width=W, height=H)
+    page.insert_image(pymupdf.Rect(60, 60, W - 60, H - 60), pixmap=_picture(200, 280))
+    path = tmp_path / "picture_only.pdf"
+    doc.save(path)
+    with caplog.at_level("WARNING"):
+        _convert(path)
+    assert "pages with no text taken: [2]" in caplog.text

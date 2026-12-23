@@ -91,19 +91,20 @@ def _pdf_to_text_fitz_fallback(pdf_path: str) -> str:
 
 
 
-# PD-1054. pymupdf4llm 0.3.4 drops every text line that lies on an image
+# PD-1054. pymupdf4llm 0.3.4 drops every text line that lies on an image covering
+# less than 90% of the page
 # (helpers/pymupdf_rag.py, write_text), also in the force_text pass that is meant
 # to output it. A scanner with text recognition puts one image on each page and
 # the recognised text on top, so all of that text was lost and only the model's
 # description of the page image was kept. These checks compare each page's
 # output with the page's own text layer and repair the pages that lost text.
 
-# A page with fewer letters and digits than this in its text layer is left as it is.
-_MIN_LAYER_CHARS = 50
+# A scanned page: one picture covers at least this share of the page area ...
+_SCAN_PICTURE_SHARE = 0.7
+# ... and at least this share of the page's letters lie on that picture.
+_SCAN_TEXT_SHARE = 0.95
 # Output that keeps less than this share of the text layer has lost text.
 _KEPT_SHARE = 0.8
-# A page whose text lies mostly on images is a scan with a text layer.
-_SCAN_SHARE = 0.8
 
 _IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
 _IMAGE_FILE_PAGE_RE = re.compile(r"-(\d+)-(?:\d+|full)\.png$")
@@ -113,90 +114,113 @@ def _letters(text: str) -> int:
     return sum(1 for c in text if c.isalnum())
 
 
-def _page_text_layer(page) -> tuple[int, int]:
-    """Letters and digits in the page's text layer, and how many lie on images."""
+def _page_layout(page) -> tuple[int, bool]:
+    """Letters and digits in the page's text layer, and whether the page is a scan.
+
+    A scan is one picture over most of the page with (nearly) all the text on it,
+    as scanners with text recognition produce. A chart with labels next to body
+    text is not a scan: part of the page's text lies off the picture.
+    """
     import pymupdf
 
-    image_rects = [
-        r for r in (pymupdf.Rect(i["bbox"]) for i in page.get_image_info()) if not r.is_empty
+    page_area = abs(page.rect) or 1.0
+    pictures = [
+        r for r in (pymupdf.Rect(i["bbox"]) & page.rect for i in page.get_image_info())
+        if not r.is_empty
     ]
+    biggest = max(pictures, key=lambda r: abs(r), default=None)
     total = 0
-    on_images = 0
+    on_biggest = 0
     for word in page.get_text("words"):
         n = _letters(word[4])
         total += n
-        if image_rects:
+        if biggest is not None:
             cx = (word[0] + word[2]) / 2
             cy = (word[1] + word[3]) / 2
-            if any(r.x0 <= cx <= r.x1 and r.y0 <= cy <= r.y1 for r in image_rects):
-                on_images += n
-    return total, on_images
+            if biggest.x0 <= cx <= biggest.x1 and biggest.y0 <= cy <= biggest.y1:
+                on_biggest += n
+    is_scan = (
+        biggest is not None
+        and total > 0
+        and abs(biggest) >= _SCAN_PICTURE_SHARE * page_area
+        and on_biggest >= _SCAN_TEXT_SHARE * total
+    )
+    return total, is_scan
 
 
 def _repair_pages_with_lost_text(pdf_path, chunks, to_md_kwargs):
-    """Put back text that pymupdf4llm dropped because it lies on an image.
+    """Put back text that pymupdf4llm dropped because it lies on a picture.
 
     chunks: pymupdf4llm page_chunks output, changed in place.
-    Returns the page numbers (1-based) of scanned pages and of other repaired pages.
-    Scanned pages: the text comes from the text layer and the page images are
-    neither referenced nor described (they show the same text).
-    Other pages that lost text: the text comes from the text layer and the
-    image references stay, so real figures are still described.
+    Returns (scanned, repaired): 1-based page numbers.
+    Scanned pages: the text comes from the text layer (what the first pass kept,
+    else the library's text-only pass, else the plain text layer), and their
+    pictures are neither referenced nor described, because they show that same
+    text. This holds even when the first pass already kept the text.
+    Other pages that lost text, however little: the text-only pass puts it back
+    and the picture references stay, so real figures are still described.
     """
     import pymupdf
 
     scanned: list[int] = []
     repaired: list[int] = []
+    layer: dict[int, int] = {}
     with pymupdf.open(pdf_path) as doc:
         for chunk in chunks:
             pno = int((chunk.get("metadata") or {}).get("page", 0)) - 1
             if pno < 0 or pno >= doc.page_count:
                 continue
-            total, on_images = _page_text_layer(doc[pno])
-            if total < _MIN_LAYER_CHARS:
+            total, is_scan = _page_layout(doc[pno])
+            if total == 0:
                 continue
+            layer[pno + 1] = total
             kept = _letters(_IMAGE_REF_RE.sub("", chunk.get("text", "")))
-            if on_images >= _SCAN_SHARE * total:
+            if is_scan:
                 scanned.append(pno + 1)
             elif kept < _KEPT_SHARE * total:
                 repaired.append(pno + 1)
 
-    pages = sorted(scanned + repaired)
-    if not pages:
-        return scanned, repaired
+        lost = sorted(scanned + repaired)
+        fresh_by_page: dict[int, str] = {}
+        if lost:
+            text_kwargs = {
+                k: v
+                for k, v in to_md_kwargs.items()
+                if k not in ("write_images", "image_path", "image_format", "pages", "page_chunks")
+            }
+            fresh = pymupdf4llm.to_markdown(
+                pdf_path,
+                pages=[p - 1 for p in lost],
+                page_chunks=True,
+                ignore_images=True,
+                **text_kwargs,
+            )
+            fresh_by_page = {
+                int((c.get("metadata") or {}).get("page", 0)): c.get("text", "") for c in fresh
+            }
 
-    text_kwargs = {
-        k: v
-        for k, v in to_md_kwargs.items()
-        if k not in ("write_images", "image_path", "image_format", "pages", "page_chunks")
-    }
-    fresh = pymupdf4llm.to_markdown(
-        pdf_path, pages=[p - 1 for p in pages], page_chunks=True, ignore_images=True, **text_kwargs
-    )
-    text_by_page = {
-        int((c.get("metadata") or {}).get("page", 0)): c.get("text", "") for c in fresh
-    }
-    with pymupdf.open(pdf_path) as doc:
         for chunk in chunks:
             page = int((chunk.get("metadata") or {}).get("page", 0))
-            if page not in pages:
+            if page not in layer:
                 continue
-            current = _letters(_IMAGE_REF_RE.sub("", chunk.get("text", "")))
-            total = _letters(doc[page - 1].get_text())
-            text = text_by_page.get(page, "")
-            if page in scanned and _letters(text) < _KEPT_SHARE * total:
-                # On a scan the text-only pass can miss text too (for example
-                # inside vector graphics). The page picture will not be
-                # described, so take the plain text layer, in reading order.
-                text = doc[page - 1].get_text(sort=True)
-            if _letters(text) <= current:
-                # Nothing gained: keep the page and its images as they were.
-                (scanned if page in scanned else repaired).remove(page)
-                continue
-            refs = [m.group(0) for m in _IMAGE_REF_RE.finditer(chunk.get("text", ""))]
+            total = layer[page]
+            current_text = _IMAGE_REF_RE.sub("", chunk.get("text", "")).strip()
+            current = _letters(current_text)
             if page in scanned:
+                text = current_text
+                if current < _KEPT_SHARE * total:
+                    text = fresh_by_page.get(page, "")
+                if _letters(text) < _KEPT_SHARE * total:
+                    text = doc[page - 1].get_text(sort=True)
                 chunk["text"] = text.strip() + "\n\n"
-            else:
+            elif page in repaired:
+                text = fresh_by_page.get(page, "")
+                if _letters(text) <= current:
+                    # The text-only pass found no more text (it lies under vector
+                    # graphics, not pictures): keep the page as it was.
+                    repaired.remove(page)
+                    continue
+                refs = [m.group(0) for m in _IMAGE_REF_RE.finditer(chunk.get("text", ""))]
                 chunk["text"] = "".join(f"{r}\n\n" for r in refs) + text.strip() + "\n\n"
     return scanned, repaired
 
@@ -353,15 +377,15 @@ class PdfConverter(DocumentConverter):
                             "PDF converter - text taken from the text layer: "
                             f"scanned pages {scanned}, other pages that lost text {repaired}"
                         )
-                    empty = [
+                    no_text = [
                         int((c.get("metadata") or {}).get("page", 0))
                         for c in raw_result
                         if isinstance(c, dict)
                         and not _letters(_IMAGE_REF_RE.sub("", c.get("text", "")))
-                        and not _IMAGE_REF_RE.search(c.get("text", ""))
                     ]
-                    if empty:
-                        logger.warning(f"PDF converter - pages with nothing taken: {empty}")
+                    if no_text:
+                        # No text at all: only pictures (described or skipped) or nothing.
+                        logger.warning(f"PDF converter - pages with no text taken: {no_text}")
                 # When page_chunks=True, result is list of dicts; normalize to single markdown string
                 if isinstance(raw_result, list):
                     markdown_text = "\n\n".join(
