@@ -192,3 +192,40 @@ def test_page_with_only_a_picture_is_logged(tmp_path: Path, caplog) -> None:
     with caplog.at_level("WARNING"):
         _convert(path)
     assert "pages with no text taken: [2]" in caplog.text
+
+
+def test_photo_with_short_caption_is_described(tmp_path: Path) -> None:
+    """A full-page photo whose only text is a caption on it is a photo, not a scan."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=W, height=H)
+    s = 0.85**0.5
+    rect = pymupdf.Rect((W - W * s) / 2, (H - H * s) / 2, (W + W * s) / 2, (H + H * s) / 2)
+    page.insert_image(rect, pixmap=_picture(200, 280), keep_proportion=False)
+    page.insert_text((rect.x0 + 20, rect.y1 - 20), "Branch opening, Port of Spain, 2018", fontsize=9)
+    path = tmp_path / "photo.pdf"
+    doc.save(path)
+    client = _client()
+    out = _convert(path, client)
+    assert client.chat.completions.create.call_count == 1
+    assert "A figure." in out
+    assert "Branch opening, Port of Spain, 2018" in out
+
+
+def test_few_labels_on_a_small_chart_are_kept(tmp_path: Path) -> None:
+    """Most of the page is intact; only a few labels on a chart were dropped."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=W, height=H)
+    chart = pymupdf.Rect(60, 40, 300, 200)
+    page.insert_image(chart, pixmap=_picture(120, 80))
+    for i in range(4):
+        page.insert_text((chart.x0 + 10, chart.y0 + 30 + i * 30), f"Label {i} fee", fontsize=9)
+    for i in range(14):
+        page.insert_text((60, 240 + i * 16), RULE.format(p=1, i=i), fontsize=9)
+    path = tmp_path / "labels.pdf"
+    doc.save(path)
+    client = _client()
+    out = _convert(path, client)
+    for i in range(4):
+        assert f"Label {i} fee" in out
+    assert RULE.format(p=1, i=13) in out
+    assert client.chat.completions.create.call_count == 1

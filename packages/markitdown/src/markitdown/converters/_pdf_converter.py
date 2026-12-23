@@ -101,9 +101,13 @@ def _pdf_to_text_fitz_fallback(pdf_path: str) -> str:
 
 # A scanned page: one picture covers at least this share of the page area ...
 _SCAN_PICTURE_SHARE = 0.7
-# ... and at least this share of the page's letters lie on that picture.
+# ... and at least this share of the page's letters lie on that picture ...
 _SCAN_TEXT_SHARE = 0.95
-# Output that keeps less than this share of the text layer has lost text.
+# ... and the page holds at least this many letters (two or three lines), so a
+# photo with a short caption on it is still a photo and gets described.
+_SCAN_MIN_LETTERS = 200
+# On a scan, first-pass output with less than this share of the text layer is
+# replaced by the text-only pass (or the plain text layer).
 _KEPT_SHARE = 0.8
 
 _IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
@@ -141,7 +145,7 @@ def _page_layout(page) -> tuple[int, bool]:
                 on_biggest += n
     is_scan = (
         biggest is not None
-        and total > 0
+        and total >= _SCAN_MIN_LETTERS
         and abs(biggest) >= _SCAN_PICTURE_SHARE * page_area
         and on_biggest >= _SCAN_TEXT_SHARE * total
     )
@@ -157,8 +161,9 @@ def _repair_pages_with_lost_text(pdf_path, chunks, to_md_kwargs):
     else the library's text-only pass, else the plain text layer), and their
     pictures are neither referenced nor described, because they show that same
     text. This holds even when the first pass already kept the text.
-    Other pages that lost text, however little: the text-only pass puts it back
-    and the picture references stay, so real figures are still described.
+    Other pages that lost any text: the text-only pass puts it back when it
+    gives more text, and the picture references stay, so real figures (and
+    photos with a short caption) are still described.
     """
     import pymupdf
 
@@ -177,7 +182,9 @@ def _repair_pages_with_lost_text(pdf_path, chunks, to_md_kwargs):
             kept = _letters(_IMAGE_REF_RE.sub("", chunk.get("text", "")))
             if is_scan:
                 scanned.append(pno + 1)
-            elif kept < _KEPT_SHARE * total:
+            elif kept < total:
+                # Any lost text, even a few labels on a chart. The text-only pass
+                # is used below only if it really gives more text.
                 repaired.append(pno + 1)
 
         lost = sorted(scanned + repaired)
@@ -216,8 +223,10 @@ def _repair_pages_with_lost_text(pdf_path, chunks, to_md_kwargs):
             elif page in repaired:
                 text = fresh_by_page.get(page, "")
                 if _letters(text) <= current:
-                    # The text-only pass found no more text (it lies under vector
-                    # graphics, not pictures): keep the page as it was.
+                    # The text-only pass misses it too (for example text inside
+                    # vector graphics): take the plain text layer, in reading order.
+                    text = doc[page - 1].get_text(sort=True)
+                if _letters(text) <= current:
                     repaired.remove(page)
                     continue
                 refs = [m.group(0) for m in _IMAGE_REF_RE.finditer(chunk.get("text", ""))]
