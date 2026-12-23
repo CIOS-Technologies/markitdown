@@ -1,3 +1,4 @@
+import re
 import sys
 import io
 import tempfile
@@ -87,6 +88,123 @@ def _pdf_to_text_fitz_fallback(pdf_path: str) -> str:
         return "\n\n".join(parts)
     finally:
         doc.close()
+
+
+
+# PD-1054. pymupdf4llm 0.3.4 drops every text line that lies on an image
+# (helpers/pymupdf_rag.py, write_text), also in the force_text pass that is meant
+# to output it. A scanner with text recognition puts one image on each page and
+# the recognised text on top, so all of that text was lost and only the model's
+# description of the page image was kept. These checks compare each page's
+# output with the page's own text layer and repair the pages that lost text.
+
+# A page with fewer letters and digits than this in its text layer is left as it is.
+_MIN_LAYER_CHARS = 50
+# Output that keeps less than this share of the text layer has lost text.
+_KEPT_SHARE = 0.8
+# A page whose text lies mostly on images is a scan with a text layer.
+_SCAN_SHARE = 0.8
+
+_IMAGE_REF_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+_IMAGE_FILE_PAGE_RE = re.compile(r"-(\d+)-(?:\d+|full)\.png$")
+
+
+def _letters(text: str) -> int:
+    return sum(1 for c in text if c.isalnum())
+
+
+def _page_text_layer(page) -> tuple[int, int]:
+    """Letters and digits in the page's text layer, and how many lie on images."""
+    import pymupdf
+
+    image_rects = [
+        r for r in (pymupdf.Rect(i["bbox"]) for i in page.get_image_info()) if not r.is_empty
+    ]
+    total = 0
+    on_images = 0
+    for word in page.get_text("words"):
+        n = _letters(word[4])
+        total += n
+        if image_rects:
+            cx = (word[0] + word[2]) / 2
+            cy = (word[1] + word[3]) / 2
+            if any(r.x0 <= cx <= r.x1 and r.y0 <= cy <= r.y1 for r in image_rects):
+                on_images += n
+    return total, on_images
+
+
+def _repair_pages_with_lost_text(pdf_path, chunks, to_md_kwargs):
+    """Put back text that pymupdf4llm dropped because it lies on an image.
+
+    chunks: pymupdf4llm page_chunks output, changed in place.
+    Returns the page numbers (1-based) of scanned pages and of other repaired pages.
+    Scanned pages: the text comes from the text layer and the page images are
+    neither referenced nor described (they show the same text).
+    Other pages that lost text: the text comes from the text layer and the
+    image references stay, so real figures are still described.
+    """
+    import pymupdf
+
+    scanned: list[int] = []
+    repaired: list[int] = []
+    with pymupdf.open(pdf_path) as doc:
+        for chunk in chunks:
+            pno = int((chunk.get("metadata") or {}).get("page", 0)) - 1
+            if pno < 0 or pno >= doc.page_count:
+                continue
+            total, on_images = _page_text_layer(doc[pno])
+            if total < _MIN_LAYER_CHARS:
+                continue
+            kept = _letters(_IMAGE_REF_RE.sub("", chunk.get("text", "")))
+            if on_images >= _SCAN_SHARE * total:
+                scanned.append(pno + 1)
+            elif kept < _KEPT_SHARE * total:
+                repaired.append(pno + 1)
+
+    pages = sorted(scanned + repaired)
+    if not pages:
+        return scanned, repaired
+
+    text_kwargs = {
+        k: v
+        for k, v in to_md_kwargs.items()
+        if k not in ("write_images", "image_path", "image_format", "pages", "page_chunks")
+    }
+    fresh = pymupdf4llm.to_markdown(
+        pdf_path, pages=[p - 1 for p in pages], page_chunks=True, ignore_images=True, **text_kwargs
+    )
+    text_by_page = {
+        int((c.get("metadata") or {}).get("page", 0)): c.get("text", "") for c in fresh
+    }
+    with pymupdf.open(pdf_path) as doc:
+        for chunk in chunks:
+            page = int((chunk.get("metadata") or {}).get("page", 0))
+            if page not in pages:
+                continue
+            current = _letters(_IMAGE_REF_RE.sub("", chunk.get("text", "")))
+            total = _letters(doc[page - 1].get_text())
+            text = text_by_page.get(page, "")
+            if page in scanned and _letters(text) < _KEPT_SHARE * total:
+                # On a scan the text-only pass can miss text too (for example
+                # inside vector graphics). The page picture will not be
+                # described, so take the plain text layer, in reading order.
+                text = doc[page - 1].get_text(sort=True)
+            if _letters(text) <= current:
+                # Nothing gained: keep the page and its images as they were.
+                (scanned if page in scanned else repaired).remove(page)
+                continue
+            refs = [m.group(0) for m in _IMAGE_REF_RE.finditer(chunk.get("text", ""))]
+            if page in scanned:
+                chunk["text"] = text.strip() + "\n\n"
+            else:
+                chunk["text"] = "".join(f"{r}\n\n" for r in refs) + text.strip() + "\n\n"
+    return scanned, repaired
+
+
+def _image_page(png: Path) -> int:
+    """1-based page of an image file written by pymupdf4llm, or 0 if unknown."""
+    m = _IMAGE_FILE_PAGE_RE.search(png.name)
+    return int(m.group(1)) + 1 if m else 0
 
 
 class PdfConverter(DocumentConverter):
@@ -202,6 +320,7 @@ class PdfConverter(DocumentConverter):
                 # Some PDFs trigger "min() iterable argument is empty" with layout or image options;
                 # retry with path-only on a fresh temp file to get at least the text.
                 raw_result = None
+                scanned: list[int] = []
                 try:
                     raw_result = pymupdf4llm.to_markdown(tmp_path, **to_md_kwargs)
                 except ValueError as e:
@@ -223,6 +342,26 @@ class PdfConverter(DocumentConverter):
                                 raise
                     else:
                         raise
+                # PD-1054: put back text lying on images (scanned pages with a text layer).
+                # Skipped after the plain-text fallback, which already has all text.
+                if isinstance(raw_result, list):
+                    scanned, repaired = _repair_pages_with_lost_text(
+                        tmp_path, raw_result, to_md_kwargs
+                    )
+                    if scanned or repaired:
+                        logger.info(
+                            "PDF converter - text taken from the text layer: "
+                            f"scanned pages {scanned}, other pages that lost text {repaired}"
+                        )
+                    empty = [
+                        int((c.get("metadata") or {}).get("page", 0))
+                        for c in raw_result
+                        if isinstance(c, dict)
+                        and not _letters(_IMAGE_REF_RE.sub("", c.get("text", "")))
+                        and not _IMAGE_REF_RE.search(c.get("text", ""))
+                    ]
+                    if empty:
+                        logger.warning(f"PDF converter - pages with nothing taken: {empty}")
                 # When page_chunks=True, result is list of dicts; normalize to single markdown string
                 if isinstance(raw_result, list):
                     markdown_text = "\n\n".join(
@@ -240,6 +379,8 @@ class PdfConverter(DocumentConverter):
                 if llm_client is not None and llm_model is not None:
                     # Find all extracted images
                     image_files = sorted(Path(image_dir).glob("*.png"))
+                    # Scanned pages: the image shows the text that is now in the output.
+                    image_files = [f for f in image_files if _image_page(f) not in scanned]
                     logger.info(f"PDF converter - Found {len(image_files)} image files in {image_dir}")
                     
                     if image_files:
